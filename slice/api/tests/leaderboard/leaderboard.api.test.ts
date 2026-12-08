@@ -14,6 +14,8 @@ import {
 
 import testPool from "../../src/config/test-database.js";
 import { createLeaderboardRouter } from "../../src/modules/leaderboard/leaderboard.routes.js";
+import { reportMatch } from "../../src/modules/matches/match.service.js";
+import { voidMatch } from "../../src/modules/matches/match-void.service.js";
 import {
   InvalidPlayerTokenError,
 } from "../../src/modules/player-auth/player-auth.js";
@@ -110,8 +112,33 @@ describe("Leaderboard API", () => {
     }
 
     await testPool.query(
+      `
+      DELETE FROM admin_audit_logs
+      WHERE target_id IN (
+        SELECT id FROM match_results WHERE league_id = $1
+      )
+      `,
+      [leagueId]
+    );
+    await testPool.query(
+      `
+      DELETE FROM score_events
+      WHERE match_result_id IN (
+        SELECT id FROM match_results WHERE league_id = $1
+      )
+      `,
+      [leagueId]
+    );
+    await testPool.query("DELETE FROM match_results WHERE league_id = $1", [
+      leagueId,
+    ]);
+    await testPool.query(
       "DELETE FROM league_members WHERE league_id = $1",
       [leagueId]
+    );
+    await testPool.query(
+      "DELETE FROM admin_users WHERE email = $1",
+      ["leaderboard-void-test@example.invalid"]
     );
     await testPool.query("DELETE FROM leagues WHERE id = $1", [leagueId]);
     await testPool.query("DELETE FROM league_periods WHERE id = $1", [
@@ -178,6 +205,248 @@ describe("Leaderboard API", () => {
       ],
       error: null,
     });
+  });
+
+  it("preserves NULLS LAST and player ID ordering for equal scores", async () => {
+    await createMembers([
+      {
+        playerId: "33333333-3333-4333-8333-333333333333",
+        score: 0,
+        scoreReachedAt: null,
+      },
+      {
+        playerId: "11111111-1111-4111-8111-111111111111",
+        score: 0,
+        scoreReachedAt: null,
+      },
+      {
+        playerId: "22222222-2222-4222-8222-222222222222",
+        score: 0,
+        scoreReachedAt: "2026-01-01T00:00:00Z",
+      },
+    ]);
+
+    const response = await request(app)
+      .get(`/api/v1/leagues/${leagueId}/leaderboard`)
+.set("Authorization", "Bearer test-player-token");
+
+    expect(response.status).toBe(200);
+    expect(response.body.data.map((entry: { playerId: string }) => entry.playerId))
+      .toEqual([
+        "22222222-2222-4222-8222-222222222222",
+        "11111111-1111-4111-8111-111111111111",
+        "33333333-3333-4333-8333-333333333333",
+      ]);
+  });
+
+  it("reorders tied players using the restored award timestamp after a void", async () => {
+    const winnerId = randomUUID();
+    const loserId = randomUUID();
+    const comparisonPlayerId = randomUUID();
+    const adminId = randomUUID();
+
+    await createMembers([
+      { playerId: winnerId, score: 0, scoreReachedAt: null },
+      { playerId: loserId, score: 0, scoreReachedAt: null },
+      { playerId: comparisonPlayerId, score: 0, scoreReachedAt: null },
+    ]);
+    await testPool.query(
+      `
+      INSERT INTO admin_users (id, email, password_hash, role)
+      VALUES ($1, 'leaderboard-void-test@example.invalid', 'test-hash', 'admin')
+      `,
+      [adminId]
+    );
+
+    const firstReport = await reportMatch(
+      {
+        externalMatchId: "leaderboard-void-older",
+        leagueId,
+        winnerId,
+        loserId,
+      },
+      testPool
+    );
+    const firstMatch = await testPool.query(
+      "SELECT id FROM match_results WHERE external_match_id = $1",
+      ["leaderboard-void-older"]
+    );
+    const comparisonFirst = await reportMatch(
+      {
+        externalMatchId: "leaderboard-void-comparison-first",
+        leagueId,
+        winnerId: comparisonPlayerId,
+        loserId,
+      },
+      testPool
+    );
+    const comparisonFirstMatch = await testPool.query(
+      "SELECT id FROM match_results WHERE external_match_id = $1",
+      ["leaderboard-void-comparison-first"]
+    );
+    const comparisonSecond = await reportMatch(
+      {
+        externalMatchId: "leaderboard-void-comparison-second",
+        leagueId,
+        winnerId: comparisonPlayerId,
+        loserId,
+      },
+      testPool
+    );
+    const comparisonSecondMatch = await testPool.query(
+      "SELECT id FROM match_results WHERE external_match_id = $1",
+      ["leaderboard-void-comparison-second"]
+    );
+    const secondReport = await reportMatch(
+      {
+        externalMatchId: "leaderboard-void-newer",
+        leagueId,
+        winnerId,
+        loserId,
+      },
+      testPool
+    );
+    const secondMatch = await testPool.query(
+      "SELECT id FROM match_results WHERE external_match_id = $1",
+      ["leaderboard-void-newer"]
+    );
+
+    expect(firstReport.duplicate).toBe(false);
+    expect(comparisonFirst.duplicate).toBe(false);
+    expect(comparisonSecond.duplicate).toBe(false);
+    expect(secondReport.duplicate).toBe(false);
+
+    // Keep the award times tied to real persisted events, but space them
+    // deterministically relative to the first award so the comparison time
+    // is strictly between the winner's two award times.
+    await testPool.query(
+      `
+      UPDATE score_events AS event
+      SET created_at = first_award.created_at + CASE event.match_result_id
+        WHEN $2 THEN INTERVAL '1 second'
+        WHEN $3 THEN INTERVAL '2 seconds'
+        WHEN $4 THEN INTERVAL '3 seconds'
+        ELSE INTERVAL '0 seconds'
+      END
+      FROM score_events AS first_award
+      WHERE first_award.match_result_id = $1
+        AND first_award.event_type = 'award'
+        AND event.match_result_id = ANY($5::uuid[])
+        AND event.event_type = 'award'
+      `,
+      [
+        firstMatch.rows[0].id,
+        comparisonFirstMatch.rows[0].id,
+        comparisonSecondMatch.rows[0].id,
+        secondMatch.rows[0].id,
+        [
+          firstMatch.rows[0].id,
+          comparisonFirstMatch.rows[0].id,
+          comparisonSecondMatch.rows[0].id,
+          secondMatch.rows[0].id,
+        ],
+      ]
+    );
+
+    await testPool.query(
+      `
+      UPDATE league_members AS member
+      SET score_reached_at = (
+        SELECT MAX(event.created_at)
+        FROM score_events event
+        JOIN match_results result_row ON result_row.id = event.match_result_id
+        WHERE event.player_id = member.player_id
+          AND result_row.league_id = member.league_id
+          AND event.event_type = 'award'
+          AND result_row.status = 'reported'
+      )
+      WHERE member.league_id = $1
+        AND member.player_id = ANY($2::uuid[])
+      `,
+      [leagueId, [winnerId, comparisonPlayerId]]
+    );
+
+    const awardTimes = await testPool.query(
+      `
+      SELECT result_row.external_match_id, event.created_at
+      FROM score_events event
+      JOIN match_results result_row ON result_row.id = event.match_result_id
+      WHERE result_row.id = ANY($1::uuid[])
+        AND event.event_type = 'award'
+      `,
+      [[
+        firstMatch.rows[0].id,
+        comparisonSecondMatch.rows[0].id,
+        secondMatch.rows[0].id,
+      ]]
+    );
+    const firstAwardTime = awardTimes.rows.find(
+      (row: { external_match_id: string }) =>
+        row.external_match_id === "leaderboard-void-older"
+    )?.created_at as Date;
+    const comparisonAwardTime = awardTimes.rows.find(
+      (row: { external_match_id: string }) =>
+        row.external_match_id === "leaderboard-void-comparison-second"
+    )?.created_at as Date;
+    const secondAwardTime = awardTimes.rows.find(
+      (row: { external_match_id: string }) =>
+        row.external_match_id === "leaderboard-void-newer"
+    )?.created_at as Date;
+
+    expect(firstAwardTime.getTime()).toBeLessThan(comparisonAwardTime.getTime());
+    expect(comparisonAwardTime.getTime()).toBeLessThan(secondAwardTime.getTime());
+
+    const beforeVoid = await request(app)
+      .get(`/api/v1/leagues/${leagueId}/leaderboard`)
+.set("Authorization", "Bearer test-player-token");
+    expect(beforeVoid.status).toBe(200);
+    expect(beforeVoid.body.data.slice(0, 2).map(
+      (entry: { playerId: string }) => entry.playerId
+    )).toEqual([comparisonPlayerId, winnerId]);
+    expect(beforeVoid.body.data[0].score).toBe(2);
+    expect(beforeVoid.body.data[1].score).toBe(2);
+
+    await voidMatch(
+      {
+        matchId: secondMatch.rows[0].id as string,
+        adminId,
+        reason: "Leaderboard timestamp regression test",
+      },
+      testPool
+    );
+    await voidMatch(
+      {
+        matchId: comparisonFirstMatch.rows[0].id as string,
+        adminId,
+        reason: "Keep tied scores after leaderboard timestamp regression test",
+      },
+      testPool
+    );
+
+    const afterVoid = await request(app)
+      .get(`/api/v1/leagues/${leagueId}/leaderboard`)
+.set("Authorization", "Bearer test-player-token");
+    expect(afterVoid.status).toBe(200);
+    expect(afterVoid.body.data.slice(0, 2).map(
+      (entry: { playerId: string }) => entry.playerId
+    )).toEqual([winnerId, comparisonPlayerId]);
+    expect(afterVoid.body.data[0].score).toBe(1);
+    expect(afterVoid.body.data[1].score).toBe(1);
+
+    const restoredTimestamp = await testPool.query(
+      `
+      SELECT member.score_reached_at = award.created_at AS timestamp_restored
+      FROM league_members member
+      JOIN score_events award
+        ON award.player_id = member.player_id
+       AND award.event_type = 'award'
+      WHERE member.league_id = $1
+        AND member.player_id = $2
+        AND award.match_result_id = $3
+      `,
+      [leagueId, winnerId, firstMatch.rows[0].id]
+    );
+    expect(restoredTimestamp.rows[0].timestamp_restored).toBe(true);
   });
 
   it("returns no more than 50 players", async () => {

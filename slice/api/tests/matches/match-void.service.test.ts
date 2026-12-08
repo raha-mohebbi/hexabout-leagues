@@ -56,6 +56,57 @@ function createVoidInput(matchId: string, customAdminId = adminId) {
   };
 }
 
+async function expectMemberMatchesValidAwards(expectedScore: number) {
+  const result = await testPool.query(
+    `
+    SELECT
+      member.score,
+      member.score = COALESCE((
+        SELECT SUM(award.points)::int
+        FROM score_events award
+        JOIN match_results result_row ON result_row.id = award.match_result_id
+        WHERE award.player_id = member.player_id
+          AND result_row.league_id = member.league_id
+          AND award.event_type = 'award'
+          AND result_row.status = 'reported'
+          AND NOT EXISTS (
+            SELECT 1
+            FROM score_events reversal
+            WHERE reversal.match_result_id = award.match_result_id
+              AND reversal.player_id = award.player_id
+              AND reversal.event_type = 'reversal'
+          )
+      ), 0) AS score_matches_awards,
+      member.score_reached_at IS NOT DISTINCT FROM (
+        SELECT MAX(award.created_at)
+        FROM score_events award
+        JOIN match_results result_row ON result_row.id = award.match_result_id
+        WHERE award.player_id = member.player_id
+          AND result_row.league_id = member.league_id
+          AND award.event_type = 'award'
+          AND result_row.status = 'reported'
+          AND NOT EXISTS (
+            SELECT 1
+            FROM score_events reversal
+            WHERE reversal.match_result_id = award.match_result_id
+              AND reversal.player_id = award.player_id
+              AND reversal.event_type = 'reversal'
+          )
+      ) AS timestamp_matches_awards
+    FROM league_members member
+    WHERE member.league_id = $1
+      AND member.player_id = $2
+    `,
+    [leagueId, winnerId]
+  );
+
+  expect(result.rows[0]).toMatchObject({
+    score: expectedScore,
+    score_matches_awards: true,
+    timestamp_matches_awards: true,
+  });
+}
+
 describe("Match void service", () => {
   beforeAll(async () => {
     const result = await testPool.query(
@@ -215,6 +266,108 @@ describe("Match void service", () => {
     );
   });
 
+  it("should restore the older award timestamp when the newer win is voided", async () => {
+    const older = await createReportedMatch("void-newer-older-award");
+    const newer = await createReportedMatch("void-newer-newer-award");
+
+    await voidMatch(createVoidInput(newer.matchId), testPool);
+
+    await expectMemberMatchesValidAwards(1);
+    const timestampResult = await testPool.query(
+      `
+      SELECT member.score_reached_at = award.created_at AS timestamp_matches
+      FROM league_members member
+      JOIN score_events award
+        ON award.player_id = member.player_id
+       AND award.event_type = 'award'
+      WHERE member.league_id = $1
+        AND member.player_id = $2
+        AND award.match_result_id = $3
+      `,
+      [leagueId, winnerId, older.matchId]
+    );
+
+    expect(timestampResult.rows[0].timestamp_matches).toBe(true);
+  });
+
+  it("should retain the newer timestamp when an older win is voided", async () => {
+    const older = await createReportedMatch("void-older-older-award");
+    const newer = await createReportedMatch("void-older-newer-award");
+
+    await voidMatch(createVoidInput(older.matchId), testPool);
+
+    await expectMemberMatchesValidAwards(1);
+    const timestampResult = await testPool.query(
+      `
+      SELECT member.score_reached_at = award.created_at AS timestamp_matches
+      FROM league_members member
+      JOIN score_events award
+        ON award.player_id = member.player_id
+       AND award.event_type = 'award'
+      WHERE member.league_id = $1
+        AND member.player_id = $2
+        AND award.match_result_id = $3
+      `,
+      [leagueId, winnerId, newer.matchId]
+    );
+
+    expect(timestampResult.rows[0].timestamp_matches).toBe(true);
+  });
+
+  it("should recalculate through multiple voids and clear the timestamp at zero", async () => {
+    const first = await createReportedMatch("void-multiple-first");
+    const second = await createReportedMatch("void-multiple-second");
+    const third = await createReportedMatch("void-multiple-third");
+
+    await voidMatch(createVoidInput(second.matchId), testPool);
+    await expectMemberMatchesValidAwards(2);
+
+    await voidMatch(createVoidInput(third.matchId), testPool);
+    await expectMemberMatchesValidAwards(1);
+    const firstTimestamp = await testPool.query(
+      `
+      SELECT member.score_reached_at = award.created_at AS timestamp_matches
+      FROM league_members member
+      JOIN score_events award
+        ON award.player_id = member.player_id
+       AND award.event_type = 'award'
+      WHERE member.league_id = $1
+        AND member.player_id = $2
+        AND award.match_result_id = $3
+      `,
+      [leagueId, winnerId, first.matchId]
+    );
+    expect(firstTimestamp.rows[0].timestamp_matches).toBe(true);
+
+    await voidMatch(createVoidInput(first.matchId), testPool);
+    await expectMemberMatchesValidAwards(0);
+  });
+
+  it("should set a new award timestamp after all earlier wins are voided", async () => {
+    const prior = await createReportedMatch("void-return-to-zero");
+    await voidMatch(createVoidInput(prior.matchId), testPool);
+    await expectMemberMatchesValidAwards(0);
+
+    const next = await createReportedMatch("void-new-win-after-zero");
+
+    await expectMemberMatchesValidAwards(1);
+    const timestampResult = await testPool.query(
+      `
+      SELECT member.score_reached_at = award.created_at AS timestamp_matches
+      FROM league_members member
+      JOIN score_events award
+        ON award.player_id = member.player_id
+       AND award.event_type = 'award'
+      WHERE member.league_id = $1
+        AND member.player_id = $2
+        AND award.match_result_id = $3
+      `,
+      [leagueId, winnerId, next.matchId]
+    );
+
+    expect(timestampResult.rows[0].timestamp_matches).toBe(true);
+  });
+
   it("should create an admin audit log", async () => {
     const { matchId } = await createReportedMatch(
       "void-match-audit"
@@ -340,6 +493,47 @@ describe("Match void service", () => {
     expect(reversalResult.rows[0].count).toBe(1);
   });
 
+  it("should serialize concurrent voids for different matches involving one player", async () => {
+    const first = await createReportedMatch("void-concurrent-distinct-first");
+    const second = await createReportedMatch("void-concurrent-distinct-second");
+
+    await Promise.all([
+      voidMatch(createVoidInput(first.matchId), testPool),
+      voidMatch(createVoidInput(second.matchId), testPool),
+    ]);
+
+    await expectMemberMatchesValidAwards(0);
+    const reversalResult = await testPool.query(
+      `
+      SELECT COUNT(*)::int AS count
+      FROM score_events
+      WHERE player_id = $1
+        AND event_type = 'reversal'
+      `,
+      [winnerId]
+    );
+    expect(reversalResult.rows[0].count).toBe(2);
+  });
+
+  it("should keep score history consistent when a report races a void", async () => {
+    const existing = await createReportedMatch("void-report-race-existing");
+
+    await Promise.all([
+      voidMatch(createVoidInput(existing.matchId), testPool),
+      reportMatch(
+        {
+          externalMatchId: "void-report-race-new",
+          leagueId,
+          winnerId,
+          loserId,
+        },
+        testPool
+      ),
+    ]);
+
+    await expectMemberMatchesValidAwards(1);
+  });
+
   it("should reject voiding a nonexistent match", async () => {
     const nonexistentMatchId =
       "88888888-8888-4888-8888-888888888888";
@@ -422,12 +616,29 @@ describe("Match void service", () => {
 
     const eventsResult = await testPool.query(
       `
-      SELECT COUNT(*)::int AS count
+      SELECT
+        COUNT(*)::int AS count,
+        COUNT(*) FILTER (WHERE event_type = 'reversal')::int AS reversals
       FROM score_events
       WHERE match_result_id = $1
-        AND event_type = 'reversal'
       `,
       [matchId]
+    );
+
+    const timestampResult = await testPool.query(
+      `
+      SELECT
+        member.score_reached_at IS NOT DISTINCT FROM award.created_at
+          AS timestamp_unchanged
+      FROM league_members member
+      JOIN score_events award
+        ON award.player_id = member.player_id
+       AND award.event_type = 'award'
+      WHERE member.league_id = $1
+        AND member.player_id = $2
+        AND award.match_result_id = $3
+      `,
+      [leagueId, winnerId, matchId]
     );
 
     const auditResult = await testPool.query(
@@ -441,7 +652,8 @@ describe("Match void service", () => {
 
     expect(matchResult.rows[0].status).toBe("reported");
     expect(scoreResult.rows[0].score).toBe(1);
-    expect(eventsResult.rows[0].count).toBe(0);
+    expect(timestampResult.rows[0].timestamp_unchanged).toBe(true);
+    expect(eventsResult.rows[0]).toEqual({ count: 1, reversals: 0 });
     expect(auditResult.rows[0].count).toBe(0);
   });
 });

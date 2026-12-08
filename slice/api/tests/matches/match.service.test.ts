@@ -138,6 +138,25 @@ describe("Match service", () => {
     );
 
     expect(eventResult.rows[0].count).toBe(1);
+
+    const timestampResult = await testPool.query(
+      `
+      SELECT lm.score_reached_at = event.created_at AS timestamp_matches
+      FROM league_members lm
+      JOIN score_events event
+        ON event.player_id = lm.player_id
+       AND event.event_type = 'award'
+      JOIN match_results result_row
+        ON result_row.id = event.match_result_id
+       AND result_row.league_id = lm.league_id
+      WHERE lm.league_id = $1
+        AND lm.player_id = $2
+        AND result_row.external_match_id = $3
+      `,
+      [leagueId, winnerId, "test-match-001"]
+    );
+
+    expect(timestampResult.rows[0].timestamp_matches).toBe(true);
   });
 
   it("should not award points twice for a duplicate match", async () => {
@@ -230,6 +249,116 @@ describe("Match service", () => {
     expect(scoreResult.rows[0].score).toBe(1);
     expect(matchResult.rows[0].count).toBe(1);
     expect(eventResult.rows[0].count).toBe(1);
+  });
+
+  it("should serialize distinct concurrent reports for the same winner", async () => {
+    const inputs = [
+      {
+        externalMatchId: "test-match-concurrent-distinct-1",
+        leagueId,
+        winnerId,
+        loserId,
+      },
+      {
+        externalMatchId: "test-match-concurrent-distinct-2",
+        leagueId,
+        winnerId,
+        loserId,
+      },
+    ];
+
+    await Promise.all(inputs.map((input) => reportMatch(input, testPool)));
+
+    const stateResult = await testPool.query(
+      `
+      SELECT
+        member.score,
+        member.score = (
+          SELECT SUM(event.points)::int
+          FROM score_events event
+          JOIN match_results result_row ON result_row.id = event.match_result_id
+          WHERE event.player_id = member.player_id
+            AND result_row.league_id = member.league_id
+            AND event.event_type = 'award'
+            AND result_row.status = 'reported'
+            AND NOT EXISTS (
+              SELECT 1
+              FROM score_events reversal
+              WHERE reversal.match_result_id = event.match_result_id
+                AND reversal.player_id = event.player_id
+                AND reversal.event_type = 'reversal'
+            )
+        ) AS score_matches_awards,
+        member.score_reached_at IS NOT DISTINCT FROM (
+          SELECT MAX(event.created_at)
+          FROM score_events event
+          JOIN match_results result_row ON result_row.id = event.match_result_id
+          WHERE event.player_id = member.player_id
+            AND result_row.league_id = member.league_id
+            AND event.event_type = 'award'
+            AND result_row.status = 'reported'
+            AND NOT EXISTS (
+              SELECT 1
+              FROM score_events reversal
+              WHERE reversal.match_result_id = event.match_result_id
+                AND reversal.player_id = event.player_id
+                AND reversal.event_type = 'reversal'
+            )
+        ) AS timestamp_matches_awards
+      FROM league_members member
+      WHERE member.league_id = $1
+        AND member.player_id = $2
+      `,
+      [leagueId, winnerId]
+    );
+
+    expect(stateResult.rows[0]).toMatchObject({
+      score: 2,
+      score_matches_awards: true,
+      timestamp_matches_awards: true,
+    });
+  });
+
+  it("should lock two-player reports in the same order regardless of winner", async () => {
+    const results = await Promise.all([
+      reportMatch(
+        {
+          externalMatchId: "test-match-concurrent-order-forward",
+          leagueId,
+          winnerId,
+          loserId,
+        },
+        testPool
+      ),
+      reportMatch(
+        {
+          externalMatchId: "test-match-concurrent-order-reverse",
+          leagueId,
+          winnerId: loserId,
+          loserId: winnerId,
+        },
+        testPool
+      ),
+    ]);
+
+    expect(results.map((result) => result.duplicate)).toEqual([
+      false,
+      false,
+    ]);
+
+    const scores = await testPool.query(
+      `
+      SELECT player_id, score
+      FROM league_members
+      WHERE league_id = $1
+      ORDER BY player_id
+      `,
+      [leagueId]
+    );
+    expect(scores.rows).toEqual([
+      { player_id: winnerId, score: 1 },
+      { player_id: loserId, score: 1 },
+    ].sort((left, right) => left.player_id.localeCompare(right.player_id)));
   });
 
   it("should reject a match if a player is not a league member", async () => {

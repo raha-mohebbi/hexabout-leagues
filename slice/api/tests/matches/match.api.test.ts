@@ -142,6 +142,27 @@ describe("Match API", () => {
     expect(response.body.success).toBe(true);
     expect(response.body.data.duplicate).toBe(false);
     expect(response.body.error).toBeNull();
+
+    const timestampResult = await testPool.query(
+      `
+      SELECT member.score = 1
+        AND member.score_reached_at = event.created_at
+          AS score_and_timestamp_match
+      FROM league_members member
+      JOIN match_results result_row
+        ON result_row.league_id = member.league_id
+       AND result_row.winner_id = member.player_id
+      JOIN score_events event
+        ON event.match_result_id = result_row.id
+       AND event.player_id = member.player_id
+       AND event.event_type = 'award'
+      WHERE member.league_id = $1
+        AND member.player_id = $2
+        AND result_row.external_match_id = $3
+      `,
+      [leagueId, winnerId, "api-test-match-001"]
+    );
+    expect(timestampResult.rows[0].score_and_timestamp_match).toBe(true);
   });
 
   it("should return 400 when request data is invalid", async () => {
