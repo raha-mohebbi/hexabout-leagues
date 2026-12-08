@@ -199,32 +199,32 @@ export async function reportMatch(
       );
     }
 
-    // 6. Record the winner's score event.
-    await client.query(
-      `
-      INSERT INTO score_events (
-        match_result_id,
-        player_id,
-        event_type,
-        points
-      )
-      VALUES ($1, $2, 'award', 1)
-      `,
-      [match.id, input.winnerId]
-    );
-
-    // 7. Increase the winner's score.
+    // 6. Record the winner's score event and update the score atomically.
+    // The event timestamp is generated after the member locks are acquired
+    // and is reused directly from PostgreSQL without losing precision.
     const scoreUpdate = await client.query(
       `
-      UPDATE league_members
+      WITH award AS (
+        INSERT INTO score_events (
+          match_result_id,
+          player_id,
+          event_type,
+          points,
+          created_at
+        )
+        VALUES ($1, $2, 'award', 1, clock_timestamp())
+        RETURNING created_at
+      )
+      UPDATE league_members AS member
       SET
-        score = score + 1,
-        score_reached_at = NOW()
-      WHERE league_id = $1
-        AND player_id = $2
-      RETURNING player_id
+        score = member.score + 1,
+        score_reached_at = award.created_at
+      FROM award
+      WHERE member.league_id = $3
+        AND member.player_id = $2
+      RETURNING member.player_id
       `,
-      [input.leagueId, input.winnerId]
+      [match.id, input.winnerId, input.leagueId]
     );
 
     if (scoreUpdate.rowCount !== 1) {

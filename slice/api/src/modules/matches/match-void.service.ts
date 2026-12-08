@@ -86,20 +86,35 @@ export async function voidMatch(
       throw new MatchVoidError("Match score event not found", 409);
     }
 
-    const scoreUpdate = await client.query(
+    const memberResult = await client.query<{ score: number }>(
       `
-      UPDATE league_members
-      SET score = score - $3
+      SELECT score
+      FROM league_members
       WHERE league_id = $1
         AND player_id = $2
-        AND score >= $3
-      RETURNING player_id
+      FOR UPDATE
       `,
-      [match.league_id, match.winner_id, awardEvent.points]
+      [match.league_id, match.winner_id]
+    );
+    const member = memberResult.rows[0];
+
+    if (!member || member.score < awardEvent.points) {
+      throw new MatchVoidError("Match score cannot be reversed", 409);
+    }
+
+    const matchUpdate = await client.query(
+      `
+      UPDATE match_results
+      SET status = 'voided', voided_at = NOW()
+      WHERE id = $1
+        AND status = 'reported'
+      RETURNING id
+      `,
+      [match.id]
     );
 
-    if (scoreUpdate.rowCount !== 1) {
-      throw new MatchVoidError("Match score cannot be reversed", 409);
+    if (matchUpdate.rowCount !== 1) {
+      throw new MatchVoidError("Match could not be voided", 409);
     }
 
     await client.query(
@@ -112,20 +127,39 @@ export async function voidMatch(
       [match.id, match.winner_id, awardEvent.points]
     );
 
-  const matchUpdate = await client.query(
-  `
-  UPDATE match_results
-  SET status = 'voided', voided_at = NOW()
-  WHERE id = $1
-    AND status = 'reported'
-  RETURNING id
-  `,
-  [match.id]
-);
+    const scoreUpdate = await client.query(
+      `
+      UPDATE league_members AS member
+      SET
+        score = member.score - $3,
+        score_reached_at = (
+          SELECT MAX(award.created_at)
+          FROM score_events AS award
+          JOIN match_results AS awarded_match
+            ON awarded_match.id = award.match_result_id
+          WHERE award.player_id = $2
+            AND awarded_match.league_id = $1
+            AND award.event_type = 'award'
+            AND awarded_match.status = 'reported'
+            AND NOT EXISTS (
+              SELECT 1
+              FROM score_events AS reversal
+              WHERE reversal.match_result_id = award.match_result_id
+                AND reversal.player_id = award.player_id
+                AND reversal.event_type = 'reversal'
+            )
+        )
+      WHERE member.league_id = $1
+        AND member.player_id = $2
+        AND member.score >= $3
+      RETURNING member.player_id
+      `,
+      [match.league_id, match.winner_id, awardEvent.points]
+    );
 
-if (matchUpdate.rowCount !== 1) {
-  throw new MatchVoidError("Match could not be voided", 409);
-}
+    if (scoreUpdate.rowCount !== 1) {
+      throw new MatchVoidError("Match score cannot be reversed", 409);
+    }
 
     await client.query(
       `
